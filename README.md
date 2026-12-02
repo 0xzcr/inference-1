@@ -1,6 +1,33 @@
-# Building an LLM Inference Engine from Scratch — Notes for Phases 1–4
+# Building an LLM Inference Engine from Scratch
 
-These notes cover everything we did up to the end of Phase 4: using an open model from HuggingFace, then rebuilding its forward pass ourselves until our logits matched the real model's. Phases 5–8 (KV cache, sampling, batching, serving) are not covered here.
+An inference engine for SmolLM2-135M (a Llama-architecture model) written from the weights up in PyTorch: the transformer forward pass, a KV cache, sampling, a slot KV cache with continuous batching, and an OpenAI-compatible streaming server. Every phase is checked against Hugging Face or against the phase before it.
+
+| Measured on an M-series Mac CPU, float32 | Result |
+|---|---|
+| KV cache vs recomputing the sequence (50 tokens) | 27.7 → 60.2 tok/s (2.2x) |
+| Continuous batching vs one request at a time (8 requests × 32 tokens) | 52.5 → 177.6 tok/s (3.4x) |
+| Mean time to first token under that load | 2.16 s → 0.26 s |
+| Batched decode output vs single-request decode (greedy) | identical tokens |
+
+## Quickstart
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pytest -q          # 7 checks, one per phase plus the server
+.venv/bin/python bench.py              # the numbers above
+.venv/bin/uvicorn server:app --port 8000
+curl -N localhost:8000/v1/completions -H 'content-type: application/json' \
+     -d '{"prompt": "The capital of France is", "max_tokens": 20, "stream": true}'
+```
+
+| File | What it holds |
+|---|---|
+| `engine.py` | Phases 4–7: weights, forward pass, KV cache, sampling, slot cache, scheduler |
+| `server.py` | Phase 8: FastAPI server, `/v1/completions` with server-sent-event streaming |
+| `bench.py` | KV-cache and continuous-batching benchmarks |
+| `test_engine.py` | The checks for every phase |
+
+The notes below walk through each phase in the order it was built.
 
 All numbers quoted as "your result" come from runs on your own machine during the session.
 
@@ -24,10 +51,10 @@ All numbers quoted as "your result" come from runs on your own machine during th
 | 2 | The generation loop by hand | done |
 | 3 | Load the weights ourselves | done |
 | 4 | Rebuild the transformer, layer by layer | done |
-| 5 | KV cache | next |
-| 6 | Sampling (temperature, top-k, top-p) | |
-| 7 | Batching and scheduling | |
-| 8 | A server with streaming | |
+| 5 | KV cache | done |
+| 6 | Sampling (temperature, top-k, top-p) | done |
+| 7 | Batching and scheduling | done |
+| 8 | A server with streaming | done |
 
 Phase 4 was split into smaller steps: 4a embeddings, 4b RMSNorm, 4c RoPE, 4d attention, 4e MLP and residuals, 4f the whole model.
 
@@ -281,102 +308,37 @@ One script (`check_again.py`) that loaded two HuggingFace models before running 
 
 ---
 
-## 10. The engine as of the end of Phase 4 (`engine.py`)
+## 10. Phases 5–8
 
-```python
-import math
-import torch
-import torch.nn.functional as F
-from safetensors import safe_open
-from huggingface_hub import hf_hub_download
+### Phase 5 — KV cache
 
-NAME = "HuggingFaceTB/SmolLM2-135M"
-N_LAYERS, N_HEADS, N_KV, HEAD_DIM = 30, 9, 3, 64
-THETA, EPS = 100000.0, 1e-5
+Without a cache, every new token re-runs the whole sequence through all 30 layers. With one, each layer keeps the K and V of every token already processed, so a new token computes only its own Q, K and V and attends to the stored ones. Generation splits into two modes: **prefill** runs the whole prompt once and fills the cache; **decode** feeds one token at a time. The cache costs about 45 KB per token in float32 (30 layers × 2 × 3 KV heads × 64 numbers × 4 bytes), and it stores the 3 KV heads, not the 9 query heads, which is the memory saving grouped-query attention was designed for.
 
-# ---- weights (loaded once, as float32; roughly 0.5 GB of memory) ----
-_f = safe_open(hf_hub_download(NAME, "model.safetensors"), framework="pt")
-def W(name): return _f.get_tensor(name).float()
+*Result:* the cached and uncached logits agree to under 1e-3, greedy output is token-for-token identical, and 50 tokens go from 27.7 to 60.2 tokens/s. The gap grows with length, because the uncached cost per token grows with the sequence while the cached cost stays nearly flat.
 
-embed = W("model.embed_tokens.weight")          # also the output matrix (tied)
-final_norm = W("model.norm.weight")
-layers = []
-for i in range(N_LAYERS):
-    p = f"model.layers.{i}."
-    layers.append(dict(
-        ln1=W(p + "input_layernorm.weight"),
-        ln2=W(p + "post_attention_layernorm.weight"),
-        Wq=W(p + "self_attn.q_proj.weight"), Wk=W(p + "self_attn.k_proj.weight"),
-        Wv=W(p + "self_attn.v_proj.weight"), Wo=W(p + "self_attn.o_proj.weight"),
-        Wg=W(p + "mlp.gate_proj.weight"), Wu=W(p + "mlp.up_proj.weight"),
-        Wd=W(p + "mlp.down_proj.weight"),
-    ))
+### Phase 6 — Sampling and stopping
 
-# ---- building blocks (each verified against HuggingFace) ----
-def rmsnorm(x, weight):
-    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS) * weight
+`sample_next` turns logits into one token: a repetition penalty first (divide positive logits, multiply negative ones, for tokens already seen), then greedy if temperature is 0, otherwise temperature scaling, top-k (keep the k largest), and top-p (keep the smallest set of tokens whose probability reaches p). Generation stops at an end token or after `max_new` tokens. This fixes the loops seen in Phase 2's greedy output.
 
-def rope_cos_sin(positions):
-    inv_freq = 1.0 / (THETA ** (torch.arange(0, HEAD_DIM, 2).float() / HEAD_DIM))
-    angles = positions[:, None].float() * inv_freq[None, :]
-    emb = torch.cat([angles, angles], dim=-1)
-    return emb.cos(), emb.sin()
+*Check:* on a known distribution [0.5, 0.3, 0.1, 0.05, 0.05], top-k=2 and top-p=0.75 both only ever draw tokens 0 and 1.
 
-def rotate_half(x):
-    half = x.shape[-1] // 2
-    return torch.cat([-x[..., half:], x[..., :half]], dim=-1)
+### Phase 7 — Slot KV cache and continuous batching
 
-def apply_rope(x, cos, sin):
-    return x * cos[:, None, :] + rotate_half(x) * sin[:, None, :]
+The Phase 5 cache is a Python list per sequence, so two sequences cannot share a forward pass. Phase 7 replaces it with `SlotCache`: one preallocated tensor per layer of shape `[slots, max_len, 3, 64]`, plus a length per slot. Each request borrows a slot. In one forward pass over a batch:
 
-def attention(h, L, cos, sin):
-    T = h.shape[0]
-    q = apply_rope((h @ L["Wq"].T).view(T, N_HEADS, HEAD_DIM), cos, sin)
-    k = apply_rope((h @ L["Wk"].T).view(T, N_KV, HEAD_DIM), cos, sin)
-    v = (h @ L["Wv"].T).view(T, N_KV, HEAD_DIM)
-    rep = N_HEADS // N_KV
-    k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
-    scores = torch.einsum("thd,shd->hts", q, k) / math.sqrt(HEAD_DIM)
-    mask = torch.triu(torch.ones(T, T, dtype=torch.bool), diagonal=1)
-    weights = scores.masked_fill(mask, float("-inf")).softmax(dim=-1)
-    out = torch.einsum("hts,shd->thd", weights, v).reshape(T, N_HEADS * HEAD_DIM)
-    return out @ L["Wo"].T
+1. the new K and V of every row are written to `cache[slot, position]` with one scatter;
+2. every row's stored keys are read back with one gather, up to the longest row;
+3. a single mask, `key_position > query_position`, is both the causal mask and the padding mask, so short rows never see the unused tail of their slot.
 
-def mlp(h, L):
-    return (F.silu(h @ L["Wg"].T) * (h @ L["Wu"].T)) @ L["Wd"].T
+`Scheduler` does **continuous (iteration-level) batching**: between every decode step it admits waiting requests into free slots and prefills them, samples one token for every running request, retires finished ones (freeing their slots), and decodes all remaining requests in one batched forward pass. A request that arrives mid-generation joins at the next step instead of waiting for the batch to drain.
 
-def layer(x, L, cos, sin):
-    x = x + attention(rmsnorm(x, L["ln1"]), L, cos, sin)
-    x = x + mlp(rmsnorm(x, L["ln2"]), L)
-    return x
+*Result (8 requests × 32 tokens):* throughput rises from 52.5 to 177.6 tokens/s and mean time to first token drops from 2.16 s to 0.26 s, because no request waits behind the others. The price is inter-token latency, 19 → 38 ms, since every step now does the work of 8 sequences. The batched output is identical to running each request alone.
 
-# ---- the whole model ----
-def forward(ids):                      # ids: 1D tensor of token IDs -> logits [T, vocab]
-    cos, sin = rope_cos_sin(torch.arange(len(ids)))
-    x = embed[ids]
-    for L in layers:
-        x = layer(x, L, cos, sin)
-    return rmsnorm(x, final_norm) @ embed.T
-```
+### Phase 8 — A streaming server
 
-A minimal check against HuggingFace:
+`server.py` is an OpenAI-compatible `/v1/completions` endpoint. One background thread owns the model and the scheduler; HTTP handlers only tokenize, hand a `Request` to that thread, and read token IDs back from a per-request queue. With `"stream": true` the response is server-sent events, one chunk per token, ending in `data: [DONE]`. Text is decoded from the whole output so far and only the new suffix is sent, so characters that span several tokens arrive whole.
 
-```python
-import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM
-from engine import forward, NAME
-
-tok = AutoTokenizer.from_pretrained(NAME)
-ref = AutoModelForCausalLM.from_pretrained(NAME, dtype=torch.float32)
-ids = tok("The capital of France is", return_tensors="pt")["input_ids"]
-
-with torch.no_grad():
-    ours = forward(ids[0])
-    theirs = ref(ids).logits[0]
-
-print("max abs diff:", (ours - theirs).abs().max().item())
-print("same next token:", ours[-1].argmax().item() == theirs[-1].argmax().item())
-```
+*Check:* the streamed pieces join to exactly the text the non-streaming call returns.
 
 ---
 
@@ -405,7 +367,7 @@ print("same next token:", ours[-1].argmax().item() == theirs[-1].argmax().item()
 
 ## 12. What comes next
 
-- **Phase 5, KV cache:** store each layer's K and V for tokens already processed, so each new token only computes its own Q/K/V and attends to the stored ones. Prefill (whole prompt, once) and decode (one token at a time) become two different modes. Cost: about 45 KB of cache per token in float32 for this model (30 layers × 2 × 3 heads × 64 numbers × 4 bytes).
-- **Phase 6, sampling:** temperature, top-k, top-p, and repetition handling, to fix the looping seen in Phase 2.
-- **Phase 7, batching and scheduling:** the ideas from Blog 2: queueing requests, running several sequences in one model call, and managing cache memory per request.
-- **Phase 8, a server:** an API with streaming of tokens.
+- **Paged KV cache:** slots reserve `max_len` tokens up front; fixed-size blocks allocated on demand (PagedAttention) would fit more concurrent requests in the same memory.
+- **Prefix caching:** requests that share a prompt prefix could share its cache blocks instead of prefilling it again.
+- **Chunked prefill:** a long prompt currently stalls every running request while it prefills; splitting it into chunks would bound that stall.
+- **Lower precision:** bfloat16 or int8 weights would halve or quarter memory traffic, which is what limits decode speed.

@@ -1,0 +1,9 @@
+torch
+safetensors
+huggingface_hub
+tokenizers
+numpy
+fastapi
+uvicorn
+httpx
+pytest
